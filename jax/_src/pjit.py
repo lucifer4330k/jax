@@ -614,7 +614,6 @@ def _infer_params_cached(
     signature: jax_jit.ArgumentSignature,
     in_avals: tuple[core.AbstractValue, ...],
     ctx_mesh: mesh_lib.Mesh,
-    qdd_token: int,
 ) -> InferParamsCacheEntry:
   return InferParamsCacheEntry()
 
@@ -649,16 +648,7 @@ def _infer_params_internal(
       args, tuple(kwargs.values()), tuple(kwargs.keys()), ji.static_argnums,
       ji.static_argnames, tree_util.default_registry)
   avals = _infer_input_type(fun, dbg_fn, dynargs)
-  # Include the current qdd state of dynamic arguments in the cache key so
-  # that changes to quasi-dynamic data (e.g. Box type/state) invalidate the
-  # cached infer_params entry. We compute a qdd_token (integer index) to
-  # represent the current qdd case, following the same pattern as _qdd_cache_index.
-  in_type_for_qdd = tuple(core.AvalQDD(a, cur_qdd(x)) if a.has_qdd
-                          else a for a, x in zip(avals, dynargs))
-  # Compute a qdd token based only on current dynargs' qdd state to
-  # disambiguate cache entries when quasi-dynamic data changes.
-  qdd_token = _qdd_cache_index_for_args(fun, ji, dynargs, avals)
-  entry = _infer_params_cached(fun, ji, signature, avals, ctx_mesh, qdd_token)
+  entry = _infer_params_cached(fun, ji, signature, avals, ctx_mesh)
 
   if entry.pjit_params is None:
     dbg = dbg_fn()
@@ -667,8 +657,6 @@ def _infer_params_internal(
     if p.params['jaxpr'].jaxpr.is_high:
       return p, p.consts + args_flat
     entry.pjit_params = p
-    # Record the qdd state for this new cache entry
-    _qdd_cache_update_for_args(fun, ji, qdd_token, dynargs, avals)
   return entry.pjit_params, entry.pjit_params.consts + dynargs
 
 def _infer_input_type(fun: Callable, dbg_fn: Callable[[], core.DebugInfo],
@@ -1264,36 +1252,6 @@ def _qdd_cache_update(fun, in_type, i, consts, aval_qdds):
   if i == len(cases):
     cases.append([(c, aval_qdd.qdd) for c, aval_qdd in zip(consts, aval_qdds)
                   if aval_qdd.has_qdd])
-
-
-# For the outer inference cache we track qdd state across calls per
-# (function, jit_info). We only need a token that changes when the current
-# dynargs' qdd state changes, since the full `_infer_params_cached` key also
-# includes `signature` and `in_avals`.
-_seen_qdd_args = weakref.WeakKeyDictionary()  # type: ignore
-
-def _qdd_cache_index_for_args(fun, jit_info, dynargs, in_avals) -> int:
-  """Compute qdd token for outer inference cache based on dynargs' qdd state."""
-  cache = _seen_qdd_args.setdefault(fun, {})
-  cases = cache.setdefault(id(jit_info), [])
-  # Extract current qdd states from dynargs that have qdd
-  current_qdds = tuple(core.cur_qdd(arg) for arg, aval in zip(dynargs, in_avals)
-                       if aval.has_qdd)
-  # Check if current qdds match any existing case
-  for i, recorded_qdds in enumerate(cases):
-    if current_qdds == recorded_qdds:
-      return i
-  return len(cases)
-
-def _qdd_cache_update_for_args(fun, jit_info, qdd_token, dynargs, in_avals):
-  """Update qdd cache for outer inference after a successful infer."""
-  cache = _seen_qdd_args.setdefault(fun, {})
-  cases = cache.setdefault(id(jit_info), [])
-  if qdd_token == len(cases):
-    # Record the qdd states for this new cache entry
-    qdds = tuple(core.cur_qdd(arg) for arg, aval in zip(dynargs, in_avals)
-                 if aval.has_qdd)
-    cases.append(qdds)
 
 
 @dataclass(frozen=True)
